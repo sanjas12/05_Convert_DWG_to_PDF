@@ -1,2 +1,2 @@
-pyautocad
-tablib
+pywin32>=306; sys_platform == "win32"
+pypdf>=5,<7
