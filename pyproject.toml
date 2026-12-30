@@ -1,10 +1,13 @@
 [project]
 name = "dwg-to-pdf"
 version = "0.1.0"
-description = "Пакетная печать DWG в PDF через AutoCAD для Windows"
+description = "Пакетная печать DWG в PDF без AutoCAD"
 readme = "readme.md"
 requires-python = ">=3.11"
 dependencies = [
     "pypdf>=5,<7",
-    "pywin32>=306; sys_platform == 'win32'",
+    "ezdwg==0.24.0",
+    "ezdxf>=1.4,<2",
+    "pymupdf>=1.25,<2",
+    "pillow>=11",
 ]

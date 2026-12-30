@@ -1,8 +1,10 @@
-"""Пакетная печать DWG через AutoCAD ActiveX."""
-import os
+"""Пакетная печать DWG без AutoCAD."""
 import re
 import sys
-import time
+import ezdwg
+import ezdxf
+from ezdxf import xref
+from ezdxf.addons.drawing import Frontend, RenderContext, config, layout, pymupdf
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,82 +22,115 @@ def choice(title, first, second):
         print("Введите 1 или 2.")
 
 
-def connect():
-    import pythoncom
-    import win32com.client as com
+class SheetEntities(ezdwg.Layout):
+    """Export one paper-space block, without viewport frames."""
 
-    # Независимый от версии ProgID обслуживает зарегистрированная версия.
-    try:
-        app = com.GetActiveObject("AutoCAD.Application")
-    except pythoncom.com_error:
-        app = com.Dispatch("AutoCAD.Application")
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        try:
-            if app.GetAcadState().IsQuiescent:
-                app.Visible = True
-                print(f"{app.Name}, версия {app.Version}")
-                return app
-        except pythoncom.com_error:
-            pass
-        time.sleep(1)
-    raise RuntimeError("AutoCAD занят. Закройте диалоговые окна и повторите запуск.")
+    def query(self, types=None, *, include_styles=True):
+        for entity in super().query(types, include_styles=include_styles):
+            if entity.handle in self.handles and entity.dxftype != "VIEWPORT":
+                yield entity
 
 
-def plot(doc, layout, path):
-    doc.ActiveLayout = layout
-    layout.RefreshPlotDeviceInfo()
-    devices = {s.lower(): s for s in layout.GetPlotDeviceNames()}
-    for name in ("dwg to pdf.pc3", "autocad pdf (general documentation).pc3"):
-        if name in devices:
-            layout.ConfigName = devices[name]
-            break
-    else:
-        raise RuntimeError("В AutoCAD не найден PDF-плоттер PC3.")
-    layout.RefreshPlotDeviceInfo()
-    if layout.ModelType:
-        layout.PlotType = 1  # acExtents
-        layout.UseStandardScale = True
-        layout.StandardScale = 0  # acScaleToFit
-        layout.CenterPlot = True
-    doc.Regen(1)
-    if not doc.Plot.PlotToFile(str(path)):
-        raise RuntimeError(f"Ошибка печати вкладки {layout.Name}")
-    with path.open("rb") as stream:
-        if len(PdfReader(stream).pages) != 1:
-            raise ValueError(f"Ожидалась одна страница для {layout.Name}")
+def read_dxf(source, path, **options):
+    result = ezdwg.to_dxf(source, str(path), **options)
+    if result.skipped_entities:
+        print(f"  Пропущены объекты: {result.skipped_by_type}")
+    doc = ezdxf.readfile(path)
+    # CAD shape fonts often lack Cyrillic glyphs on another operating system.
+    for style in doc.styles:
+        if style.dxf.font.lower().endswith(".shx") or style.dxf.font in ("", "txt"):
+            style.dxf.font = "DejaVuSans.ttf" if sys.platform.startswith("linux") else "Arial.ttf"
+    for text in doc.query("MTEXT"):
+        family = "DejaVu Sans" if sys.platform.startswith("linux") else "Arial"
+        text.text = re.sub(r"\\[fF][^|;]+", lambda _: "\\f" + family, text.text)
+    return doc
 
 
-def convert(app, source, out, model, separate):
-    docs = app.Documents
-    for i in range(docs.Count):
-        opened = docs.Item(i).FullName
-        if opened and Path(opened).resolve() == source.resolve():
-            raise RuntimeError("Чертёж уже открыт. Закройте его и повторите запуск.")
+def add_view(sheet, entity):
+    data = entity.dxf
+    viewport = sheet.add_viewport(
+        data["center"], (data["width"], data["height"]),
+        data.get("view_center", (0, 0)), data["view_height"],
+    )
+    viewport.dxf.view_target_point = data.get("view_target", (0, 0, 0))
+    viewport.dxf.view_twist_angle = data.get("view_twist_angle", 0)
+
+
+def drawing_pages(source, temp, model):
+    dwg = ezdwg.read(str(source))
+    sheets = []
+    if not model:
+        paper = list(dwg.paperspace().query())
+        for name, info in dwg.layouts().items():
+            if info["model"]:
+                continue
+            handles = info["viewport_handles"]
+            selected = set()
+            views = []
+            for entity in paper:
+                mode, owner = dwg.entity_placement(entity.handle) or (None, None)
+                belongs = (mode == 1 and info["active"]) or (
+                    owner is not None and owner == info["block_record_handle"]
+                )
+                if entity.dxftype == "VIEWPORT":
+                    # The first viewport describes the sheet itself. Older DWG
+                    # versions may only expose ownership and paper dimensions.
+                    data = entity.dxf
+                    full_page = (data["width"], data["height"]) == (
+                        info["paper_width"], info["paper_height"]
+                    )
+                    if entity.handle in handles[1:] or (not handles and belongs and not full_page):
+                        views.append(entity)
+                elif belongs:
+                    selected.add(entity.handle)
+            if selected or views:
+                sheets.append((name, selected, views))
+            else:
+                print(f"  {name}: нет доступных объектов листа.")
+        if not sheets:
+            raise ValueError("Нет читаемых листов. Выберите 2 — модель целиком.")
+
+    drawing = read_dxf(dwg, temp / "model.dxf", modelspace_only=True)
+    if model:
+        yield "Model", drawing.modelspace()
+        return
+    for i, (name, selected, views) in enumerate(sheets):
+        sheet = drawing.layouts.new(f"PDF_{i}")
+        if selected:
+            subset = SheetEntities(dwg, "PAPERSPACE")
+            subset.handles = selected
+            overlay = read_dxf(subset, temp / f"sheet{i}.dxf")
+            loader = xref.Loader(overlay, drawing)
+            loader.load_modelspace(sheet)
+            loader.execute()
+        for view in views:
+            add_view(sheet, view)
+        yield name, sheet
+
+
+def render(space, path):
+    backend = pymupdf.PyMuPdfBackend()
+    settings = config.Configuration(background_policy=config.BackgroundPolicy.WHITE,
+                                    color_policy=config.ColorPolicy.BLACK)
+    Frontend(RenderContext(space.doc), backend, config=settings).draw_layout(space)
+    if not backend.records:
+        raise ValueError(f"{space.name}: нет геометрии для печати.")
+    page = layout.Page(420, 297, margins=layout.Margins.all(8))
+    path.write_bytes(backend.get_pdf_bytes(page))
+
+
+def convert(source, out, model, separate):
     with TemporaryDirectory(dir=out) as folder:
         temp = Path(folder)
         pages = []
-        doc = docs.Open(str(source), True)  # только чтение
-        try:
-            doc.Activate()
-            previous = doc.GetVariable("BACKGROUNDPLOT")
-            try:
-                doc.SetVariable("BACKGROUNDPLOT", 0)
-                layouts = sorted((x for x in doc.Layouts if bool(x.ModelType) == model),
-                                 key=lambda x: x.TabOrder)
-                if not layouts:
-                    raise RuntimeError("Нет вкладок для выбранного режима.")
-                for index, layout in enumerate(layouts, 1):
-                    print(f"  {index}/{len(layouts)}  {layout.Name}")
-                    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', layout.Name)
-                    path = temp / f"{index:03d}_{name[:100]}.pdf"
-                    plot(doc, layout, path)
-                    pages.append(path)
-            finally:
-                doc.SetVariable("BACKGROUNDPLOT", previous)
-        finally:
-            doc.Close(False)
-
+        for index, (name, space) in enumerate(drawing_pages(source, temp, model), 1):
+            print(f"  {index}. {name}", flush=True)
+            safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name)
+            path = temp / f"{index:03d}_{safe[:100]}.pdf"
+            render(space, path)
+            pages.append(path)
+        if not pages:
+            raise ValueError("Нет страниц для печати.")
         if separate:
             target = out / source.stem
             target.mkdir(exist_ok=True)
@@ -127,14 +162,11 @@ def main():
     model = choice("Что печатать?", "Листы", "Модель целиком") == 2
     separate = not model and choice("Как сохранить листы?", "Один PDF на чертёж",
                                     "Отдельный PDF на каждый лист") == 2
-    if os.name != "nt":
-        raise RuntimeError("Для печати требуется Windows с установленным AutoCAD.")
-    app = connect()
     errors = 0
     for i, source in enumerate(files, 1):
         print(f"\n[{i}/{len(files)}] {source.name}")
         try:
-            convert(app, source, out, model, separate)
+            convert(source, out, model, separate)
         except Exception as exc:
             errors += 1
             print(f"  Ошибка: {exc}")
