@@ -1,11 +1,12 @@
 DWG → PDF для Windows
-Нужны настольный AutoCAD с ActiveX и Python 3.11 или 3.12.
-В командной строке из папки проекта выполните один раз:
-  py -3 -m venv .venv
-  .venv\Scripts\python.exe -m pip install -r requirements.txt
+Нужны Windows, настольный AutoCAD с ActiveX и uv.
+Установка uv в PowerShell:
+  winget install --id astral-sh.uv -e
+Откройте новое окно PowerShell в папке проекта и выполните:
+  uv sync --locked
 
 Поместите DWG в IN, закройте эти чертежи и запустите:
-  .venv\Scripts\python.exe converter.py
+  uv run --locked python converter.py
 
 Enter выбирает первый пункт. Используется запущенный AutoCAD или версия,
 зарегистрированная в Windows для AutoCAD.Application. Версия выводится в консоли.
@@ -18,4 +19,3 @@ Enter выбирает первый пункт. Используется зап�
 2 — OUT\Имя.pdf, вся модель на одной странице с подбором масштаба.
 Одноимённые PDF заменяются. Старые файлы с другими именами сохраняются.
 Подпапки IN не обрабатываются. Ошибки выводятся в консоль.
-Старые скрипты 00 и 01 и окружение venv для запуска не используются.

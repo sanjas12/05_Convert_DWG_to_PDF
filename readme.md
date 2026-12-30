@@ -4,16 +4,17 @@
 
 ## Установка
 
-Понадобятся Windows, настольный AutoCAD с поддержкой ActiveX и Python (рекомендуется 3.11 или 3.12). В AutoCAD должен быть доступен один из PDF-плоттеров — `DWG To PDF.pc3` или `AutoCAD PDF (General Documentation).pc3`.
+Понадобятся Windows, настольный AutoCAD с поддержкой ActiveX и [uv](https://docs.astral.sh/uv/getting-started/installation/). В AutoCAD должен быть доступен плоттер `DWG To PDF.pc3` или `AutoCAD PDF (General Documentation).pc3`.
 
-Откройте PowerShell в папке проекта и выполните один раз:
+Если uv ещё не установлен, выполните в PowerShell команду `winget install --id astral-sh.uv -e` и откройте новое окно терминала.
+
+В папке проекта выполните команду:
 
 ```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+uv sync --locked
 ```
 
-Команды создают новое окружение `.venv` и устанавливают `pywin32` для управления AutoCAD и `pypdf` для проверки и объединения страниц.
+uv при необходимости загрузит Python 3.12, создаст окружение `.venv` и установит версии зависимостей из `uv.lock`. Активировать окружение вручную не нужно. Зависимости указаны в [pyproject.toml](pyproject.toml). Библиотека `pywin32` устанавливается только в Windows.
 
 ## Запуск
 
@@ -21,7 +22,7 @@ py -3 -m venv .venv
 2. Запустите конвертер из папки проекта.
 
    ```powershell
-   .\.venv\Scripts\python.exe converter.py
+   uv run --locked python converter.py
    ```
 
 3. Выберите режим для всей партии. **Enter** выбирает первый пункт каждого меню.
@@ -55,7 +56,7 @@ py -3 -m venv .venv
 ## Тесты
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_converter
+uv run --locked python -m unittest -v test_converter
 ```
 
 Тесты имитируют AutoCAD и проверяют порядок страниц, раздельное сохранение листов, печать модели и обработку ошибки. Для проверки реальной печати запустите конвертер в Windows на тестовом DWG и откройте полученный PDF.
