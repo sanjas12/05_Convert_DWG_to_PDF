@@ -4,7 +4,7 @@ import sys
 import ezdwg
 import ezdxf
 from ezdxf import xref
-from ezdxf.math import BoundingBox2d
+from ezdxf.math import BoundingBox2d, Vec3
 from ezdxf.fonts import fonts
 from ezdxf.addons.drawing.unified_text_renderer import UnifiedTextRenderer
 from ezdxf.addons.drawing import Frontend, RenderContext, config, layout, pymupdf
@@ -35,6 +35,69 @@ class SheetEntities(ezdwg.Layout):
         for entity in super().query(types, include_styles=include_styles):
             if entity.handle in self.handles and entity.dxftype != "VIEWPORT":
                 yield entity
+
+
+# doPDF at 300 dpi rounds pen widths to whole device dots.
+DOT_PT = 72 / 300
+
+
+class PlotRenderer(pymupdf.PyMuPdfRenderBackend):
+    def resolve_stroke_width(self, width):
+        points = super().resolve_stroke_width(width)
+        return max(1, round(points / DOT_PT)) * DOT_PT
+
+    def finish_filling(self, shape, properties):
+        if properties.handle not in self.outlined_text:
+            return super().finish_filling(shape, properties)
+        # Condensed TrueType lettering is plotted with a hairline contour.
+        color = self.resolve_color(properties.color)
+        shape.finish(width=DOT_PT, color=color, fill=color, lineJoin=1,
+                     closePath=True, even_odd=True,
+                     oc=self.get_optional_content_group(properties.layer))
+
+
+class PlotBackend(pymupdf.PyMuPdfBackend):
+    def __init__(self, space):
+        super().__init__()
+        self.outlined_text = {
+            item.dxf.handle for item in space.query("TEXT")
+            if item.dxf.width < 0.999 and item.dxf.style.upper() == "ARIAL"
+        }
+
+    def make_backend(self, page, settings):
+        renderer = PlotRenderer(page, settings)
+        renderer.outlined_text = self.outlined_text
+        return renderer
+
+
+class PlotFrontend(Frontend):
+    def draw_text_entity_2d(self, entity, properties):
+        face = self.get_font_face(properties)
+        if entity.dxf.style.upper() == "ARIAL" and face.family == "Liberation Sans":
+            # Match the Arial cap height and advance at the same CAD text size.
+            entity = entity.copy()
+            entity.dxf.height *= 0.99
+            entity.dxf.width *= 0.956 if entity.dxf.width >= 1 else 0.976
+        super().draw_text_entity_2d(entity, properties)
+
+    def draw_mtext_entity(self, entity, properties):
+        # Paired directional symbols in communication links must fit their
+        # enclosing circle independently of installed symbol fonts.
+        if (entity.dxf.attachment_point != 5 or entity.plain_text() != "↗↗"
+                or not entity.dxf.extrusion.isclose((0, 0, 1))):
+            return super().draw_mtext_entity(entity, properties)
+        origin = entity.dxf.insert
+        height = entity.dxf.char_height
+        angle = entity.get_rotation()
+        # Geometry in units of cap height. Use a filled contour so the stem
+        # and arrowhead scale together even when the entire model fits on A3.
+        arrow = [(-0.49, -0.37), (0.20, 0.32), (-0.31, 0.32), (-0.31, 0.48),
+                 (0.48, 0.48), (0.48, -0.31), (0.32, -0.31), (0.32, 0.20),
+                 (-0.37, -0.49)]
+        for center in (-0.65, 0.65):
+            points = [origin + Vec3((x + center) * height, y * height).rotate_deg(angle)
+                      for x, y in arrow]
+            self.pipeline.draw_filled_polygon(points, properties)
 
 
 class PrintTextRenderer(UnifiedTextRenderer):
@@ -70,6 +133,8 @@ def read_dxf(source, path, **options):
         # Many Arial substitutes have no diagonal arrows.
         symbol = any("\u2190" <= ch <= "\u21ff" for ch in text.text)
         replacement = "DejaVu Sans" if symbol and fonts.find_best_match(family="DejaVu Sans") else family
+        if family == "Liberation Sans" and re.search(r"\\[fF]arial[|;]", text.text, re.I):
+            text.dxf.char_height *= 0.96
         text.text = re.sub(r"\\[fF][^|;]+", lambda _: "\\f" + replacement, text.text)
     return doc
 
@@ -166,7 +231,9 @@ def print_frame(space, info):
     # The PDF backend truncates page sizes to whole points.
     def mm(size):
         return (round(size * 72 / 25.4) + 0.1) * 25.4 / 72
-    page = layout.Page(mm(width), mm(height), margins=layout.Margins.all(3.2))
+    # Printable area calibrated against the reference virtual printer.
+    margins = layout.Margins(top=3.2, bottom=3.26, left=3.11, right=3.39)
+    page = layout.Page(mm(width), mm(height), margins=margins)
     return page, layout.Settings(content_rotation=rotation), frames[0]
 
 
@@ -226,10 +293,10 @@ def drawing_pages(source, temp, model):
 
 
 def render(space, path, info):
-    backend = pymupdf.PyMuPdfBackend()
+    backend = PlotBackend(space)
     settings = config.Configuration(background_policy=config.BackgroundPolicy.WHITE,
                                     color_policy=config.ColorPolicy.BLACK)
-    frontend = Frontend(RenderContext(space.doc), backend, config=settings)
+    frontend = PlotFrontend(RenderContext(space.doc), backend, config=settings)
     frontend.pipeline.text_engine = PrintTextRenderer()
     frontend.draw_layout(space)
     if not backend.records:

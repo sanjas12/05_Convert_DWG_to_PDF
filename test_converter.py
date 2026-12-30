@@ -81,3 +81,52 @@ class Conversion(unittest.TestCase):
         model.add_lwpolyline([(x + 900, y) for x, y in corners], close=True,
                              dxfattribs={"layer": "BORDER"})
         self.assertIsNone(print_frame(model, settings))
+
+    def test_plot_weights(self):
+        drawing = ezdxf.new()
+        model = drawing.modelspace()
+        for y, weight in enumerate([5, 18, 25, 60]):
+            model.add_line((0, y), (4, y), dxfattribs={"lineweight": weight})
+        path = self.out / "pens.pdf"
+        render(model, path, {})
+        with pymupdf.open(path) as pdf:
+            widths = [round(x["width"], 2) for x in pdf[0].get_drawings() if x["type"] == "s"]
+            self.assertEqual(widths, [0.24, 0.48, 0.72, 1.68])
+
+    def test_paired_arrows(self):
+        drawing = ezdxf.new()
+        model = drawing.modelspace()
+        model.add_circle((0, 0), 3)
+        model.add_mtext("↗↗", dxfattribs={"char_height": 2.5, "attachment_point": 5,
+                                           "insert": (0, 0), "rotation": 90})
+        path = self.out / "arrows.pdf"
+        render(model, path, {})
+        with pymupdf.open(path) as pdf:
+            paths = pdf[0].get_drawings()
+            circle = next(x["rect"] for x in paths if x["type"] == "s")
+            arrows = [x["rect"] for x in paths if x["fill"] == (0, 0, 0)]
+            self.assertEqual(len(arrows), 2)
+            self.assertTrue(all(circle.contains(arrow) for arrow in arrows))
+            self.assertGreater(abs(arrows[0].y0 - arrows[1].y0), circle.height / 2)
+            self.assertAlmostEqual(arrows[0].width / circle.width, 0.40, delta=0.01)
+
+    def test_condensed_arial_outline(self):
+        drawing = ezdxf.new()
+        drawing.styles.new("ARIAL", dxfattribs={"font": "Arial.ttf"})
+        model = drawing.modelspace()
+        for y, width in enumerate((1.0, 0.8)):
+            model.add_text("IP:123", dxfattribs={"style": "ARIAL", "width": width,
+                                               "insert": (0, 5 * y), "height": 2.5})
+        path = self.out / "labels.pdf"
+        render(model, path, {})
+        with pymupdf.open(path) as pdf:
+            paths = pdf[0].get_drawings()
+            labels = [x for x in paths if x["fill"] == (0, 0, 0)]
+            self.assertEqual(len(labels), 2)
+            normal, condensed = sorted(labels, key=lambda x: -x["rect"].width)
+            self.assertEqual(normal["type"], "f")
+            strokes = [x for x in paths if "s" in x["type"]]
+            self.assertEqual(len(strokes), 1)
+            self.assertEqual(strokes[0]["rect"], condensed["rect"])
+            self.assertAlmostEqual(strokes[0]["width"], 0.24, places=3)
+        self.assertEqual([e.dxf.width for e in model], [1.0, 0.8])
