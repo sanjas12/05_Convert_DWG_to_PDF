@@ -6,7 +6,15 @@ DWG → PDF для Windows
   uv sync --locked
 
 Поместите DWG в IN, закройте эти чертежи и запустите:
-  uv run --locked python converter.py
+  uv run --locked main.py
+
+Запуск в виртуальной машине (Bash)
+Если проект находится в общей папке, можно хранить окружение в домашнем каталоге виртуальной машины. Выполните из корня проекта без предварительного uv sync:
+
+UV_PROJECT_ENVIRONMENT="$HOME/.local/share/veik/05_Convert_DWG_to_PDF" uv run --locked main.py
+UV_PROJECT_ENVIRONMENT="$HOME/.local/share/veik/05_Convert_DWG_to_PDF" uv run --locked python -m unittest -v test_converter
+
+Первая команда запускает меню, вторая — тесты. В Linux доступны меню и тесты. Для печати нужен запуск в Windows с установленным AutoCAD.
 
 Enter выбирает первый пункт. Используется запущенный AutoCAD или версия,
 зарегистрированная в Windows для AutoCAD.Application. Версия выводится в консоли.

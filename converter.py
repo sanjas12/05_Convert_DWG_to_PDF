@@ -142,10 +142,14 @@ def main():
     return int(bool(errors))
 
 
-if __name__ == "__main__":
+def cli():
     try:
         sys.exit(main())
     except (KeyboardInterrupt, EOFError):
         sys.exit("Запуск прерван.")
     except Exception as exc:
         sys.exit(f"Ошибка: {exc}")
+
+
+if __name__ == "__main__":
+    cli()
