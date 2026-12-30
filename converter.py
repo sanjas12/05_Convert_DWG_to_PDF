@@ -4,6 +4,9 @@ import sys
 import ezdwg
 import ezdxf
 from ezdxf import xref
+from ezdxf.math import BoundingBox2d
+from ezdxf.fonts import fonts
+from ezdxf.addons.drawing.unified_text_renderer import UnifiedTextRenderer
 from ezdxf.addons.drawing import Frontend, RenderContext, config, layout, pymupdf
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,13 +16,16 @@ from pypdf import PdfReader, PdfWriter
 ROOT = Path(__file__).resolve().parent
 
 
-def choice(title, first, second):
-    print(f"\n{title}\n  1. {first}\n  2. {second}")
+def choice(title, *options):
+    print(f"\n{title}")
+    for index, option in enumerate(options, 1):
+        print(f"  {index}. {option}")
+    valid = {str(i) for i in range(1, len(options) + 1)}
     while True:
         value = input("Ваш выбор [1]: ").strip() or "1"
-        if value in ("1", "2"):
+        if value in valid:
             return int(value)
-        print("Введите 1 или 2.")
+        print(f"Введите номер от 1 до {len(options)}.")
 
 
 class SheetEntities(ezdwg.Layout):
@@ -31,18 +37,40 @@ class SheetEntities(ezdwg.Layout):
                 yield entity
 
 
+class PrintTextRenderer(UnifiedTextRenderer):
+    """Match the explicit italic and bold flags from MTEXT runs."""
+
+    def get_font(self, font_face):
+        if not font_face.filename and font_face.family:
+            style = "Bold" if font_face.is_bold else ""
+            if font_face.is_italic:
+                style += " Italic"
+            face = fonts.find_best_match(family=font_face.family, style=style.strip() or "Regular")
+            if face:
+                font_face = face
+        return super().get_font(font_face)
+
+
 def read_dxf(source, path, **options):
     result = ezdwg.to_dxf(source, str(path), **options)
     if result.skipped_entities:
         print(f"  Пропущены объекты: {result.skipped_by_type}")
     doc = ezdxf.readfile(path)
-    # CAD shape fonts often lack Cyrillic glyphs on another operating system.
+    # Prefer a metric-compatible Arial substitute when Arial is unavailable.
+    family = next((name for name in ("Arial", "Liberation Sans", "DejaVu Sans")
+                   if fonts.find_best_match(family=name)), "Arial")
     for style in doc.styles:
-        if style.dxf.font.lower().endswith(".shx") or style.dxf.font in ("", "txt"):
-            style.dxf.font = "DejaVuSans.ttf" if sys.platform.startswith("linux") else "Arial.ttf"
+        filename = style.dxf.font.lower()
+        if filename.endswith(".shx") or filename in ("", "txt", "arial.ttf"):
+            italic = style.dxf.name.upper() == "ARIAL" and not filename
+            face = fonts.find_best_match(family=family, style="Italic" if italic else "Regular")
+            if face:
+                style.dxf.font = face.filename
     for text in doc.query("MTEXT"):
-        family = "DejaVu Sans" if sys.platform.startswith("linux") else "Arial"
-        text.text = re.sub(r"\\[fF][^|;]+", lambda _: "\\f" + family, text.text)
+        # Many Arial substitutes have no diagonal arrows.
+        symbol = any("\u2190" <= ch <= "\u21ff" for ch in text.text)
+        replacement = "DejaVu Sans" if symbol and fonts.find_best_match(family="DejaVu Sans") else family
+        text.text = re.sub(r"\\[fF][^|;]+", lambda _: "\\f" + replacement, text.text)
     return doc
 
 
@@ -54,6 +82,92 @@ def add_view(sheet, entity):
     )
     viewport.dxf.view_target_point = data.get("view_target", (0, 0, 0))
     viewport.dxf.view_twist_angle = data.get("view_twist_angle", 0)
+
+
+def restore_text(dwg, drawing):
+    # The intermediate DXF can lose justification and width factors.
+    def key(value, point):
+        return value, round(point[0], 6), round(point[1], 6)
+
+    original = {}
+    for item in dwg.modelspace().query("TEXT"):
+        data = item.dxf
+        original[key(data["text"], data["insert"])] = data
+    for item in drawing.modelspace().query("TEXT"):
+        data = original.get(key(item.dxf.text, item.dxf.insert))
+        if not data:
+            continue
+        item.dxf.width = data.get("width") or 1
+        if data.get("align_point") is not None:
+            item.dxf.align_point = data["align_point"]
+            item.dxf.halign = data.get("halign", 0)
+            item.dxf.valign = data.get("valign", 0)
+
+
+def restore_weights(dwg, drawing):
+    """Match strokes by layer and geometry because DXF export reorders entities."""
+    layers = {layer.handle: layer.name for layer in dwg.layers}
+    for layer in dwg.layers:
+        if layer.name in drawing.layers and layer.lineweight is not None:
+            drawing.layers.get(layer.name).dxf.lineweight = layer.lineweight
+
+    def key(kind, layer, points):
+        return kind, layer, tuple((round(p[0], 7), round(p[1], 7)) for p in points)
+
+    weights = {}
+    for entity in dwg.modelspace().query(["LINE", "LWPOLYLINE", "CIRCLE"]):
+        data = entity.dxf
+        kind = entity.dxftype
+        if kind == "LINE":
+            points = [data["start"], data["end"]]
+        elif kind == "CIRCLE":
+            points = [data["center"], (data["radius"], 0)]
+        else:
+            points = data["points"]
+        layer = layers.get(data.get("layer_handle"))
+        weights[key(kind, layer, points)] = data.get("lineweight")
+
+    for item in drawing.modelspace().query("LINE LWPOLYLINE CIRCLE"):
+        kind = item.dxftype()
+        if kind == "LINE":
+            points = [item.dxf.start, item.dxf.end]
+        elif kind == "CIRCLE":
+            points = [item.dxf.center, (item.dxf.radius, 0)]
+        else:
+            points = item.vertices()
+        weight = weights.get(key(kind, item.dxf.layer, points))
+        if weight is not None:
+            item.dxf.lineweight = weight
+
+
+def print_frame(space, info):
+    """Only crop a single named rectangular frame matching the DWG paper."""
+    if info.get("paper_units") != 1:
+        return None
+    width, height = (round(info[k] or 0) for k in ("paper_width", "paper_height"))
+    if min(width, height) <= 10:
+        return None
+    rotation = (360 - 90 * info.get("plot_rotation", 0)) % 360
+    expected = (height, width) if rotation in (90, 270) else (width, height)
+    frames = []
+    for line in space.query("LWPOLYLINE"):
+        if not (line.closed and len(line) == 4 and not line.has_arc):
+            continue
+        if not re.search(r"border|рамка|frame", line.dxf.layer, re.I):
+            continue
+        vertices = list(line.vertices())
+        box = BoundingBox2d(vertices)
+        if any(abs(a - b) > 2 for a, b in zip(box.size, expected)):
+            continue
+        if all(any(v.isclose(p, abs_tol=1e-5) for p in vertices) for v in box.rect_vertices()):
+            frames.append(box)
+    if len(frames) != 1:
+        return None
+    # The PDF backend truncates page sizes to whole points.
+    def mm(size):
+        return (round(size * 72 / 25.4) + 0.1) * 25.4 / 72
+    page = layout.Page(mm(width), mm(height), margins=layout.Margins.all(3.2))
+    return page, layout.Settings(content_rotation=rotation), frames[0]
 
 
 def drawing_pages(source, temp, model):
@@ -91,8 +205,11 @@ def drawing_pages(source, temp, model):
             raise ValueError("Нет читаемых листов. Выберите 2 — модель целиком.")
 
     drawing = read_dxf(dwg, temp / "model.dxf", modelspace_only=True)
+    restore_text(dwg, drawing)
+    restore_weights(dwg, drawing)
     if model:
-        yield "Model", drawing.modelspace()
+        info = next((v for v in dwg.layouts().values() if v["model"]), {})
+        yield "Model", drawing.modelspace(), info
         return
     for i, (name, selected, views) in enumerate(sheets):
         sheet = drawing.layouts.new(f"PDF_{i}")
@@ -105,29 +222,38 @@ def drawing_pages(source, temp, model):
             loader.execute()
         for view in views:
             add_view(sheet, view)
-        yield name, sheet
+        yield name, sheet, {}
 
 
-def render(space, path):
+def render(space, path, info):
     backend = pymupdf.PyMuPdfBackend()
     settings = config.Configuration(background_policy=config.BackgroundPolicy.WHITE,
                                     color_policy=config.ColorPolicy.BLACK)
-    Frontend(RenderContext(space.doc), backend, config=settings).draw_layout(space)
+    frontend = Frontend(RenderContext(space.doc), backend, config=settings)
+    frontend.pipeline.text_engine = PrintTextRenderer()
+    frontend.draw_layout(space)
     if not backend.records:
         raise ValueError(f"{space.name}: нет геометрии для печати.")
-    page = layout.Page(420, 297, margins=layout.Margins.all(8))
-    path.write_bytes(backend.get_pdf_bytes(page))
+    frame = print_frame(space, info)
+    if frame:
+        page, placement, box = frame
+        print(f"  Печать по рамке {page.width:.0f} × {page.height:.0f} мм")
+        pdf = backend.get_pdf_bytes(page, settings=placement, render_box=box)
+    else:
+        page = layout.Page(420, 297, margins=layout.Margins.all(8))
+        pdf = backend.get_pdf_bytes(page)
+    path.write_bytes(pdf)
 
 
-def convert(source, out, model, separate):
+def convert(source, out, model, separate, *, full_model=False):
     with TemporaryDirectory(dir=out) as folder:
         temp = Path(folder)
         pages = []
-        for index, (name, space) in enumerate(drawing_pages(source, temp, model), 1):
+        for index, (name, space, info) in enumerate(drawing_pages(source, temp, model), 1):
             print(f"  {index}. {name}", flush=True)
             safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name)
             path = temp / f"{index:03d}_{safe[:100]}.pdf"
-            render(space, path)
+            render(space, path, {} if full_model else info)
             pages.append(path)
         if not pages:
             raise ValueError("Нет страниц для печати.")
@@ -159,14 +285,16 @@ def main():
     if not files:
         print(f"Поместите DWG в {incoming}")
         return 0
-    model = choice("Что печатать?", "Листы", "Модель целиком") == 2
+    mode = choice("Что печатать?", "Листы", "Модель по рамке (автоматически)",
+                  "Вся модель на A3")
+    model = mode != 1
     separate = not model and choice("Как сохранить листы?", "Один PDF на чертёж",
                                     "Отдельный PDF на каждый лист") == 2
     errors = 0
     for i, source in enumerate(files, 1):
         print(f"\n[{i}/{len(files)}] {source.name}")
         try:
-            convert(source, out, model, separate)
+            convert(source, out, model, separate, full_model=mode == 3)
         except Exception as exc:
             errors += 1
             print(f"  Ошибка: {exc}")

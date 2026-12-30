@@ -17,6 +17,7 @@ htmlcov/
 /IN/*
 !/IN/02.dwg
 !/IN/test.DWG
+!/IN/test.pdf
 /OUT/
 
 # Временные файлы AutoCAD

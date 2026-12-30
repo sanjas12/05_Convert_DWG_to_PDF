@@ -7,7 +7,7 @@ import ezdwg
 import ezdxf
 import pymupdf
 
-from converter import convert
+from converter import convert, render, print_frame
 
 
 class Conversion(unittest.TestCase):
@@ -42,7 +42,7 @@ class Conversion(unittest.TestCase):
         for name, end in [("Б", (5, 0)), ("А", (0, 5))]:
             sheet = doc.layouts.new(name)
             sheet.add_line((0, 0), end)
-            pages.append((name, sheet))
+            pages.append((name, sheet, {}))
         with patch("converter.drawing_pages", return_value=pages):
             convert(self.source, self.out, False, False)
         with pymupdf.open(self.out / "demo.pdf") as pdf:
@@ -58,3 +58,26 @@ class Conversion(unittest.TestCase):
                 convert(self.source, self.out, True, False)
         self.assertEqual(target.read_bytes(), b"previous")
         self.assertEqual(set(self.out.iterdir()), {target, self.source})
+
+    def test_rotated_model_frame(self):
+        drawing = ezdxf.new()
+        model = drawing.modelspace()
+        corners = [(0, 0), (840, 0), (840, 594), (0, 594)]
+        model.add_lwpolyline(corners, close=True, dxfattribs={"layer": "BORDER"})
+        model.add_line((-500, -500), (-300, -300))
+        model.add_line((0, 0), (100, 0))
+        settings = dict(paper_units=1, paper_width=594, paper_height=841, plot_rotation=1)
+        path = self.out / "frame.pdf"
+        render(model, path, settings)
+        with pymupdf.open(path) as pdf:
+            self.assertEqual(pdf[0].rect, pymupdf.Rect(0, 0, 1684, 2384))
+            frame, mark = [x["rect"] for x in pdf[0].get_drawings()
+                           if x["type"] == "s" and x["rect"].x0 >= 0]
+            for value, expected in zip(frame, (8.9, 14.2, 1674.2, 2369.6)):
+                self.assertAlmostEqual(value, expected, delta=1)
+            self.assertLess(mark.x1, 10)
+            self.assertLess(mark.y1, 300)
+
+        model.add_lwpolyline([(x + 900, y) for x, y in corners], close=True,
+                             dxfattribs={"layer": "BORDER"})
+        self.assertIsNone(print_frame(model, settings))
