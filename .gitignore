@@ -1,0 +1,32 @@
+# Виртуальные окружения Python
+/.venv/
+/venv/
+
+# Кеш Python и тестов
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Локальные настройки IDE
+/.idea/
+/.vscode/
+
+# Рабочие чертежи и результаты конвертации
+/IN/*
+!/IN/02.dwg
+!/IN/test.DWG
+/OUT/
+
+# Временные файлы AutoCAD
+*.[dD][wW][lL]
+*.[dD][wW][lL]2
+*.[sS][vV]$
+*.bak
+
+# Журналы и системные файлы
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
